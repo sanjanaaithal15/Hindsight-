@@ -1,0 +1,316 @@
+# My Agent Kept Leaking Daytona Sandboxes — Hindsight Traced It
+
+Nothing in the system was technically wrong.
+
+The agent was spinning up Daytona sandboxes, running code inside them, and returning results. Every task completed. Every response looked correct. From every observable metric, the system looked healthy.
+
+And yet the sandbox count kept climbing.
+
+At first, it didn't feel like a system issue. The agent was doing exactly what it was asked — isolating code execution, running it securely, reporting back. But something was off. Subtly off. The kind of wrong that doesn't break anything — it just quietly runs up a bill.
+
+By the time we noticed, there were dozens of sandboxes sitting in a stopped state across sessions. Not deleted. Not archived. Just stopped — still consuming disk, still on the account, still accumulating cost.
+
+The agent had created them all.
+
+It had cleaned up almost none of them.
+
+---
+
+## The System We Thought We Built
+
+The architecture was designed to run AI-generated code safely. Every time the agent needed to execute something — run a script, test a code snippet, validate output — it provisioned a fresh [Daytona](https://github.com/daytonaio/daytona) sandbox, ran the code inside it, and returned the result.
+
+The appeal was real: sub-200ms sandbox creation, complete isolation, billed only for what you use. On paper, a clean fit for an agent that executes code on demand.
+
+![Architecture diagram showing the full sandbox lifecycle: Agent provisioning a Daytona sandbox, the happy path calling daytona.delete() with Hindsight retaining cleaned_up: True, the error path where delete() is never called leaving the sandbox stopped, and the weekly reflect() job surfacing the leak pattern to an alert pipeline](daytona-pipeline-diagram.png)
+
+The setup looked like this:
+
+```python
+from daytona import Daytona, DaytonaConfig, CreateSandboxBaseParams
+
+daytona = Daytona(DaytonaConfig(api_key=os.environ["DAYTONA_API_KEY"]))
+
+def run_in_sandbox(code: str) -> str:
+    # Spin up a fresh sandbox for every task
+    sandbox = daytona.create(CreateSandboxBaseParams(language="python"))
+
+    response = sandbox.process.code_run(code)
+
+    if response.exit_code != 0:
+        return f"Error: {response.result}"
+
+    # Clean up
+    daytona.delete(sandbox)
+
+    return response.result
+```
+
+Clean lifecycle on paper: create, run, delete. But this only worked when the agent exited cleanly. When a task errored mid-execution, when the agent timed out, when an exception was raised before `daytona.delete()` — the sandbox was left running. No cleanup. No signal.
+
+We added [Hindsight](https://github.com/vectorize-io/hindsight) as the agent's long-term memory layer. Every task — what the agent was asked to do, what sandbox it created, whether it completed, whether it cleaned up — got retained into a Hindsight memory bank. The idea was that the agent should learn over time: which tasks succeeded, which ones failed, where cleanup was being skipped.
+
+Here's how we wired Hindsight into the agent loop:
+
+```python
+from hindsight_client import Hindsight
+
+memory = Hindsight(base_url="http://localhost:8888")
+BANK = "daytona-agent-v1"
+
+def run_task(task: str, code: str) -> str:
+    # Pull relevant past experiences before starting
+    past_experience = memory.recall(
+        bank_id=BANK,
+        query=task,
+    )
+
+    sandbox_id = None
+    result = None
+
+    try:
+        sandbox = daytona.create(CreateSandboxBaseParams(language="python"))
+        sandbox_id = sandbox.id
+
+        response = sandbox.process.code_run(code)
+        result = response.result
+
+        daytona.delete(sandbox)
+        cleaned_up = True
+
+    except Exception as e:
+        result = f"Error: {str(e)}"
+        cleaned_up = False
+
+    # Retain this interaction as an experience — including cleanup status
+    memory.retain(
+        bank_id=BANK,
+        content=(
+            f"Task: {task}\n"
+            f"Sandbox ID: {sandbox_id}\n"
+            f"Result: {result[:300]}\n"
+            f"Cleaned up: {cleaned_up}"
+        ),
+    )
+
+    return result
+```
+
+The intent: Daytona gives the agent isolated execution. Hindsight gives it memory of what happened across tasks — including whether cleanup actually ran.
+
+What we didn't expect was that Hindsight would become the first place we saw evidence of a resource leak the agent had been silently causing for days.
+
+---
+
+## The Failure That Didn't Look Like One
+
+The agent wasn't failing.
+
+Tasks were completing. Results were returning. From the outside, the system looked healthy.
+
+The issue lived in the exception path — the one we weren't actively watching.
+
+When the agent encountered an unexpected error mid-execution, it raised an exception and exited. The `daytona.delete()` call at the bottom of the function never ran. The sandbox was left in a running state. Daytona's default auto-stop would eventually kick in after 15 minutes of inactivity — but stopped is not deleted.
+
+This is the critical distinction:
+
+- **Stopped**: memory cleared, filesystem persists, disk costs continue
+- **Archived**: filesystem compressed, minimal cost, not immediately usable
+- **Deleted**: fully removed, no further cost
+
+The agent was creating sandboxes that auto-stopped but never got deleted. Every failed task added one more stopped sandbox to the account. Over days of operation across multiple sessions, the count grew.
+
+Here's what the lifecycle actually looked like versus what we assumed:
+
+```
+What we assumed:
+create() → run() → delete() ✓
+
+What actually happened on errors:
+create() → run() → Exception raised → [delete() never called] → auto-stop after 15min → sitting stopped, costing disk
+
+Stopped ≠ Deleted.
+```
+
+There was no error in our logs for the leak itself. The exceptions were logged. The failed tasks were logged. But nothing connected "this task failed" to "this sandbox was never cleaned up." That connection only existed across sessions — and we had no cross-session memory.
+
+Until Hindsight.
+
+---
+
+## When Correct Systems Produce Wrong Outcomes
+
+From an infrastructure perspective, everything was functioning correctly.
+
+The agent was creating sandboxes correctly. Daytona was running code correctly. The exception handling was logging correctly.
+
+But the agent was stateless across sessions. It had no memory of what it had created, what it had finished, what it had abandoned. Every new session started fresh — no knowledge of the sandboxes sitting stopped from the day before.
+
+This is what made the failure so hard to detect. The agent wasn't doing anything wrong in any single session. The problem only existed across sessions.
+
+**Before Hindsight:**
+> Session 1: Agent creates sandbox `sb-a1b2`, task errors, sandbox never deleted.
+> Session 2: Agent creates sandbox `sb-c3d4`, task errors, sandbox never deleted.
+> Session 3: Agent creates sandbox `sb-e5f6`, task completes, sandbox deleted.
+> *(Meanwhile: sb-a1b2 and sb-c3d4 are sitting stopped, accumulating disk cost. No signal anywhere.)*
+
+**After Hindsight:**
+> Session 4: Before creating a new sandbox, agent `recall()`s past tasks.
+> Hindsight surfaces: "Previous tasks sb-a1b2 and sb-c3d4 were created but not confirmed deleted."
+> Agent checks sandbox status, cleans up orphaned sandboxes before proceeding.
+
+Same agent. Same code. Completely different resource footprint — because the agent finally had memory of its own actions across sessions.
+
+---
+
+## Why Observability Didn't Help
+
+We had logs. We had task-level tracing. We had Daytona's dashboard.
+
+None of it connected the dots.
+
+The logs showed individual task failures. The dashboard showed sandbox counts. But nothing told us: "these stopped sandboxes were created by this agent and never cleaned up because of these specific failures."
+
+That correlation required looking across sessions — across time — at the pattern of what the agent created versus what it deleted.
+
+Traditional observability is good at catching failures of execution within a session. This was a failure of resource accounting across sessions. And cross-session resource accounting doesn't show up in per-request traces.
+
+It shows up in patterns.
+
+---
+
+## Where Hindsight Made a Difference
+
+Hindsight wasn't monitoring the Daytona dashboard. It didn't have visibility into sandbox states directly. What it had was a growing log of retained experiences — every task, every sandbox ID created, every cleanup status.
+
+Through its `reflect` operation, it began surfacing a recurring pattern:
+
+> *"Sandbox created but cleanup not confirmed: sb-a1b2, sb-c3d4, sb-g7h8"*
+> *"11 of 14 recent tasks show no confirmed delete. Pattern consistent across error conditions."*
+> *"Agent creates sandboxes without verifying cleanup on exception paths."*
+
+We ran a `reflect` call against the memory bank:
+
+```python
+reflection = memory.reflect(
+    bank_id=BANK,
+    query="What patterns exist in sandbox creation and cleanup across recent tasks?",
+)
+print(reflection)
+```
+
+The output:
+
+> *Observation: The agent consistently creates Daytona sandboxes but fails to confirm deletion in error cases. 11 of 14 retained task experiences show sandbox_id present but cleaned_up: False. The pattern correlates with exception-path exits. Sandboxes are likely accumulating in a stopped state.*
+
+We hadn't written that. Hindsight synthesized it from 14 retained experiences across multiple sessions.
+
+Individually, each failed task looked like an isolated error. Collectively, they were evidence of a systematic cleanup gap — one that only became visible when you looked across sessions instead of at a single trace.
+
+---
+
+## Tracing It Back
+
+Once we started thinking in terms of cross-session resource accounting instead of per-task errors, the investigation shifted.
+
+We stopped asking: *"Why did this task fail?"*
+We started asking: *"Why are sandboxes accumulating across sessions?"*
+
+That's what led us to the exception path. The `daytona.delete()` call was only reachable on the happy path. Any exception before it — a code execution timeout, an API error, an unexpected result format — left the sandbox orphaned.
+
+The agent was stateless. It couldn't check on session start what it had left behind. It had no way to know it was accumulating a resource debt across tasks.
+
+Hindsight gave it that awareness.
+
+---
+
+## The Fix
+
+We made three changes.
+
+**First**, we wrapped sandbox lifecycle in a context manager to guarantee cleanup regardless of exceptions:
+
+```python
+from contextlib import contextmanager
+
+@contextmanager
+def managed_sandbox():
+    sandbox = daytona.create(CreateSandboxBaseParams(language="python"))
+    sandbox_id = sandbox.id
+    try:
+        yield sandbox
+    finally:
+        # Always runs — even on exception
+        try:
+            daytona.delete(sandbox)
+            cleaned_up = True
+        except Exception as cleanup_error:
+            cleaned_up = False
+            print(f"Cleanup failed for {sandbox_id}: {cleanup_error}")
+
+        memory.retain(
+            bank_id=BANK,
+            content=f"Sandbox {sandbox_id} lifecycle complete. Cleaned up: {cleaned_up}",
+        )
+```
+
+Now every sandbox gets a `delete()` attempt regardless of what happens during execution.
+
+**Second**, we added a startup reconciliation step — on each new session, the agent `recall()`s recent sandbox activity and checks for any that were created but not confirmed deleted:
+
+```python
+def reconcile_sandboxes_on_startup():
+    past = memory.recall(
+        bank_id=BANK,
+        query="sandboxes created but not confirmed deleted",
+    )
+    if "cleaned_up: False" in past:
+        # Surface to operator or attempt cleanup via Daytona API
+        send_alert(f"Potentially orphaned sandboxes detected:\n{past}")
+```
+
+**Third**, we added a periodic `reflect` job to catch new patterns before they became multi-day accumulation:
+
+```python
+import schedule
+
+def weekly_reflection():
+    reflection = memory.reflect(
+        bank_id=BANK,
+        query="What patterns exist in sandbox cleanup failures across recent tasks?",
+    )
+    if "cleaned_up: False" in reflection or "accumulating" in reflection.lower():
+        send_alert(f"Sandbox resource leak pattern detected:\n{reflection}")
+
+schedule.every().monday.at("09:00").do(weekly_reflection)
+```
+
+Once the context manager was in place and the startup reconciliation was running, the stopped sandbox count stopped growing. The `reflect` job gave us early warning when a new failure mode emerged that bypassed cleanup.
+
+---
+
+## What the [Hindsight Documentation](https://hindsight.vectorize.io/) Got Right That We Ignored
+
+The docs describe three memory layers: world facts, experiences, and mental models. We'd been retaining task results but treating cleanup status as an afterthought — a footnote in the retained content, not a structured field.
+
+The moment we made `cleaned_up: True/False` a consistent, queryable part of every retained experience, `recall()` and `reflect()` could actually reason about it. Structured retention is what makes `reflect()` useful — garbage in, garbage out applies to agent memory the same as any other system.
+
+`reflect` is the operation that closes the learning loop. Without it, you have an agent that accumulates experiences but never synthesizes them into understanding. The [agent memory features in Vectorize](https://vectorize.io/features/agent-memory) frame this well: experiences track what the agent has done, mental models track what the agent has learned. You need both.
+
+We had the experiences. We just weren't reflecting on them.
+
+---
+
+## Lessons
+
+**Stopped is not deleted.** Daytona sandboxes auto-stop after 15 minutes of inactivity by default — but stopped sandboxes still consume disk and still appear on your account. If your agent doesn't call `delete()`, the sandbox persists. Use `auto_delete_interval` if you want true ephemeral behavior, or use `ephemeral=True` at creation time for short-lived tasks.
+
+**Exception paths are where resource leaks live.** The happy path almost always cleans up correctly. It's the error cases — timeouts, unexpected exceptions, API failures — that leave things behind. Wrap resource lifecycle in context managers or `try/finally` blocks. Never put cleanup only on the success path.
+
+**Cross-session resource accounting requires cross-session memory.** Per-request logs and traces can't show you that the same agent created 11 sandboxes across 5 sessions and cleaned up only 3 of them. That pattern only exists at the session aggregate level. Hindsight's `reflect` synthesized it automatically — your APM tool won't.
+
+**Retain structured cleanup status, not just task outcomes.** `reflect()` is only as good as what you retained. If you log "task completed" but don't log "sandbox deleted: true/false", Hindsight has no signal to reason about resource lifecycle. Make cleanup status an explicit field in every retained experience.
+
+**Run `reflect` on a schedule, not just on demand.** By the time we ran `reflect` and discovered the leak, 11 sandboxes had accumulated. A weekly reflection pass would have caught it after 2 or 3. Hindsight's value compounds over time — use it proactively, not just as a post-mortem tool.
+
+The agent works correctly now. Every sandbox has a guaranteed cleanup path, corrections get retained, and a weekly `reflect` gives us a readable summary of resource patterns across sessions. The system isn't more reliable because we made the agent smarter — it's more reliable because we finally gave it memory of its own resource footprint across time.
